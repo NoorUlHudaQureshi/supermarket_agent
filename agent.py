@@ -5,6 +5,7 @@ Run from this folder:  python agent.py
 import asyncio
 from pathlib import Path
 
+from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain.chat_models import init_chat_model
 from langchain.embeddings import init_embeddings
@@ -15,47 +16,47 @@ from langchain_core.vectorstores import InMemoryVectorStore
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 HERE = Path(__file__).parent
+load_dotenv(HERE / ".env")  # reads GOOGLE_API_KEY
 
-# ---- Models: use the same ones as your course project --------------------
-# Ollama (local):  ollama pull qwen3.5:4b   and   ollama pull nomic-embed-text
-# Gemini (cloud):  CHAT_PROVIDER = "google_genai", set the GOOGLE_API_KEY variable
-CHAT_MODEL = "qwen3.5:4b"
-CHAT_PROVIDER = "ollama"
-EMBED_MODEL = "nomic-embed-text"
-EMBED_PROVIDER = "ollama"
+# ---- Models: Google Gemini (cloud) ----------------------------------------
+# Put GOOGLE_API_KEY in the .env file next to this script. Never put it in code.
+CHAT_MODEL = "gemini-3.5-flash-lite"
+CHAT_PROVIDER = "google_genai"
+EMBED_MODEL = "gemini-embedding-2"
+EMBED_PROVIDER = "google_genai"
 
 # ---- Step 2: RAG over the store policy -----------------------------------
 text = (HERE / "data" / "store_policy.txt").read_text(encoding="utf-8")
 
-# TODO 1: split `text` into chunks of 300 characters with 50 characters of overlap.
-#   Hint: RecursiveCharacterTextSplitter(chunk_size=..., chunk_overlap=...).split_text(text)
-chunks = [text]
+# Split the policy into small overlapping chunks.
+chunks = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=50).split_text(text)
 
 embeddings = init_embeddings(model=EMBED_MODEL, provider=EMBED_PROVIDER)
 
-# TODO 2: embed the chunks and keep them in an in-memory vector store.
-#   Hint: InMemoryVectorStore.from_texts(chunks, embeddings)
-store = None
+# Embed the chunks and keep them in memory.
+# One chunk per call: gemini-embedding-2 can merge several inputs into one vector.
+store = InMemoryVectorStore(embeddings)
+for chunk in chunks:
+    store.add_texts([chunk])
 
 
 @tool
 def search_policy(query: str) -> str:
     """Search the Campus Mart store policy: opening hours, returns, refunds,
     home delivery and fees, payment methods, loyalty points, damaged products."""
-    # TODO 3: get the 3 most similar chunks and return their text joined by "\n---\n".
-    #   Hint: docs = store.similarity_search(query, k=3)
-    #         return "\n---\n".join(doc.page_content for doc in docs)
-    return "TODO 3 not done yet"
+    docs = store.similarity_search(query, k=3)
+    return "\n---\n".join(doc.page_content for doc in docs)
 
 
 # ---- Step 4: the agent -----------------------------------------------------
 SYSTEM_PROMPT = """You are the customer assistant of Campus Mart supermarket.
 - Store rules (hours, returns, refunds, delivery, payment, loyalty, damaged items): call search_policy.
-- TODO 5a: write the rule that says when to call check_stock.
+- Stock, availability or price of a product: call check_stock with the short product name. Never answer these from memory.
 - A question with two parts: use a tool for each part.
 - Use only facts returned by the tools. Copy numbers and prices exactly.
 - Keep answers to 1-2 short sentences.
-- TODO 5b: write the rule for questions the tools cannot answer. The reply must be exactly:
+- If the question is about neither store rules nor a product's stock or price, call no tool.
+- If no tool applies, or the tool results do not contain the answer (including "item not found"), reply exactly:
   I don't know. Please ask at the customer counter."""
 
 QUESTIONS = [
@@ -81,17 +82,16 @@ async def ask(agent, question: str) -> None:
 
 
 async def main() -> None:
-    # TODO 6: start the MCP server, load its tools, and give the agent BOTH tools.
-    #   async with MCPAdapter(HERE / "stock_server.py") as mcp:
-    #       mcp_tools = await mcp.list_tools()
-    #       agent = create_agent(
-    #           model=init_chat_model(CHAT_MODEL, model_provider=CHAT_PROVIDER),
-    #           tools=[ ... ],            # <- the RAG tool and the MCP tools
-    #           system_prompt=SYSTEM_PROMPT,
-    #       )
-    #       for question in QUESTIONS:
-    #           await ask(agent, question)
-    raise NotImplementedError("TODO 6 not done yet")
+    # Start the MCP server, load its tools, and give the agent both kinds of tool.
+    async with MCPAdapter(HERE / "stock_server.py") as mcp:
+        mcp_tools = await mcp.list_tools()
+        agent = create_agent(
+            model=init_chat_model(CHAT_MODEL, model_provider=CHAT_PROVIDER),
+            tools=[search_policy, *mcp_tools],
+            system_prompt=SYSTEM_PROMPT,
+        )
+        for question in QUESTIONS:
+            await ask(agent, question)
 
 
 if __name__ == "__main__":
